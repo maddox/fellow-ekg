@@ -32,6 +32,16 @@ def _celsius(value: str | None) -> float | None:
     return (number - 32) * 5 / 9 if unit == "F" else number
 
 
+# Base modes seen on firmware 1.2.5CL. The mode string can carry a UI overlay
+# after a '+', e.g. ``S_Heat+tset`` (dial being turned) or ``S_Heat+menu``.
+MODE_OFF = "S_Off"
+MODE_STARTING = "S_StartupToTempr"
+MODE_HEAT = "S_Heat"
+MODE_HOLD = "S_Hold"
+MODE_STANDBY = "S_Standby"  # kettle lifted off the base
+ON_MODES = frozenset({MODE_STARTING, MODE_HEAT, MODE_HOLD})
+
+
 @dataclass(frozen=True)
 class EKGState:
     """Output of the ``state`` CLI command.
@@ -58,12 +68,59 @@ class EKGState:
 
     @property
     def mode(self) -> str | None:
-        """Kettle mode, e.g. ``S_Off``."""
+        """Raw kettle mode, e.g. ``S_Off`` or ``S_Heat+tset``."""
         return self.values.get("mode")
 
     @property
+    def base_mode(self) -> str | None:
+        """Mode without the UI overlay: ``S_Heat+tset`` -> ``S_Heat``."""
+        mode = self.mode
+        return None if mode is None else mode.split("+", 1)[0]
+
+    @property
+    def mode_overlay(self) -> str | None:
+        """UI overlay on the mode: ``tset`` (dial turning), ``menu``, or None."""
+        mode = self.mode
+        if mode is None or "+" not in mode:
+            return None
+        return mode.split("+", 1)[1]
+
+    @property
+    def is_on(self) -> bool | None:
+        """True while starting, heating or holding; False when off.
+
+        None when it can't be told, e.g. while the kettle is off the base
+        (``S_Standby``): the kettle returns to its previous mode when it's
+        put back.
+        """
+        base = self.base_mode
+        if base in ON_MODES:
+            return True
+        if base == MODE_OFF:
+            return False
+        return None
+
+    @property
+    def is_heating(self) -> bool:
+        return self.base_mode in (MODE_STARTING, MODE_HEAT)
+
+    @property
+    def is_holding(self) -> bool:
+        return self.base_mode == MODE_HOLD
+
+    @property
+    def off_base(self) -> bool:
+        """The kettle is lifted off its base."""
+        return self.base_mode == MODE_STANDBY
+
+    @property
+    def display_units(self) -> str | None:
+        """Units shown on the display: ``'F'`` or ``'C'``."""
+        return {"0": "F", "1": "C"}.get(self.values.get("units", ""))
+
+    @property
     def temperature(self) -> float | None:
-        """Current water temperature in °C."""
+        """Current water temperature in °C. None while off the base."""
         return _celsius(self.values.get("tempr"))
 
     @property

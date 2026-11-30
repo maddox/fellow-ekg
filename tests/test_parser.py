@@ -92,3 +92,33 @@ def test_stale_output_from_other_command_is_rejected():
 def test_only_output_after_last_echo():
     body = HELP_SNIPPET + "I (1) Cli: cmd len 5: 'state'\nmode=S_Off\nI (2) Cli: command 'state' ret 0\n"
     assert parse_cli_output(body, "state") == ["mode=S_Off"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "base", "overlay", "is_on", "heating", "holding", "off_base"),
+    [
+        ("S_Off", "S_Off", None, False, False, False, False),
+        ("S_StartupToTempr", "S_StartupToTempr", None, True, True, False, False),
+        ("S_Heat", "S_Heat", None, True, True, False, False),
+        ("S_Heat+tset", "S_Heat", "tset", True, True, False, False),
+        ("S_Heat+menu", "S_Heat", "menu", True, True, False, False),
+        ("S_Hold", "S_Hold", None, True, False, True, False),
+        ("S_Standby", "S_Standby", None, None, False, False, True),
+    ],
+)
+def test_mode_helpers(mode, base, overlay, is_on, heating, holding, off_base):
+    state = parse_state([f"mode={mode}"])
+    assert state.base_mode == base
+    assert state.mode_overlay == overlay
+    assert state.is_on is is_on
+    assert state.is_heating is heating
+    assert state.is_holding is holding
+    assert state.off_base is off_base
+
+
+def test_standby_temperature_is_nan():
+    # Real values while lifted off the base.
+    state = parse_state(["mode=S_Standby", "tempr=nan C", "temprT=96.111115 C", "units=1"])
+    assert state.temperature is None
+    assert state.target_temperature == pytest.approx(96.11, abs=0.01)
+    assert state.display_units == "C"

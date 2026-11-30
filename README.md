@@ -15,7 +15,8 @@ Home Assistant.
 
 - Find kettles on the LAN via mDNS
 - Read firmware info, water temperature, target and boil temperatures, and kettle mode
-- Turn the heater on and off, with an automatic shut-off timer
+- Turn the kettle on and off and set its target temperature, through the
+  kettle's own controls, so it heats and holds exactly as if you'd used it by hand
 - Fully async (`aiohttp`), and accepts a shared session, as Home Assistant expects
 - Small: one required dependency (`aiohttp`), with `zeroconf` optional for discovery
 
@@ -80,8 +81,10 @@ Pass an existing `AsyncZeroconf` instance via `aiozc=` to reuse it.
 | `get_firmware_info()` | `GET /` | `FirmwareInfo(version, build_date, build_time, running_partition)`. No side effects; good for connection checks |
 | `get_state()` | `state` | `EKGState`; see below. One request returns everything |
 | `get_temperature()` | `state` | Current water temperature in °C (`float \| None`) |
-| `heat_on(max_seconds=600)` | `heaton` | Turns the heater on and schedules `heatoff` after `max_seconds` |
-| `heat_off()` | `heatoff` | Turns the heater off and cancels the timer |
+| `turn_on()` | `2` | Presses the power button if the kettle is off. It heats to its set temperature, then holds. Returns the new `EKGState` |
+| `turn_off()` | `2` | Presses the power button if the kettle is on |
+| `set_target_temperature(celsius)` | `left`/`right` | Turns the dial until `target_temperature` is the closest step to `celsius`. Only works while the kettle is on |
+| `press_power()` | `2` | One raw press of the power button, which toggles |
 | `command(cmd)` | any | Escape hatch: returns output lines for any CLI command |
 | `close()` | | Closes the session if the client created it |
 
@@ -89,7 +92,10 @@ Errors:
 
 - `EKGConnectionError`: the kettle is unreachable, timed out, or returned an HTTP error
 - `EKGCommandError`: the kettle rejected the command, or produced no output for it
-- Both inherit from `EKGError`
+- `EKGStateError`: the kettle can't do that right now. It's off the base, in
+  the settings menu, off when you try to set the target, or it didn't respond
+  to a press
+- All inherit from `EKGError`
 
 ### `EKGState`
 
@@ -97,8 +103,12 @@ All temperatures are in °C, whatever the kettle's display units are.
 
 | Property | Source line | Example |
 |---|---|---|
-| `mode` | `mode=S_Off` | `"S_Off"` |
-| `temperature` | `tempr=26.110954 C` | `26.11`, the current water temperature |
+| `mode` | `mode=S_Heat+tset` | `"S_Heat+tset"`, raw; see [Modes](#modes) |
+| `base_mode` / `mode_overlay` | | `"S_Heat"` / `"tset"` |
+| `is_on` | | `True` while starting, heating or holding, `False` when off, `None` while off the base |
+| `is_heating` / `is_holding` / `off_base` | | `bool` |
+| `display_units` | `units=0` | `"F"` (`0`) or `"C"` (`1`) |
+| `temperature` | `tempr=26.110954 C` | `26.11`, the current water temperature. `None` off the base (`tempr=nan C`) |
 | `target_temperature` | `temprT=96.111115 C` | `96.11`, the kettle's own target (set on the dial) |
 | `boil_temperature` | `temprB=100.000000 C` | `100.0`, adjusted for the altitude setting |
 | `display_setpoint` | `temps=205 F` | `(205.0, "F")`, the target as the display shows it |
@@ -127,6 +137,27 @@ ticks=-1430236073 -1439438423 -1430237792
 ble conn=0
 ```
 
+### Modes
+
+Observed on firmware 1.2.5CL. A `+` suffix is a UI overlay on the base mode.
+
+| Mode | Meaning |
+|---|---|
+| `S_Off` | Off |
+| `S_StartupToTempr` | About 3 s right after power-on |
+| `S_Heat` | Heating to the set temperature |
+| `S_Hold` | At the set temperature and holding it |
+| `S_Standby` | Lifted off the base. Returns to the previous mode when put back |
+| `+tset` | The dial was just turned. Clears after about 2–3 s |
+| `+menu` | The settings menu is open. `scrname` shows the page, e.g. `menu - units.png` |
+
+Behavior worth knowing:
+
+- Each dial click moves the setpoint 5 °F, with 212 °F at the top. The dial is
+  ignored while the kettle is off.
+- Button `2` is power. Button `1` does nothing while the kettle is off.
+- In °C mode, `tempsc` shows garbage like `192 2C`. `temprT` is always correct.
+
 ### Discovery
 
 - `async_discover(timeout=5.0, aiozc=None) -> list[DiscoveredKettle]`
@@ -148,17 +179,14 @@ This library is meant to back a custom integration:
 
 ## Safety
 
-`heat_on()` sends `heaton`, which **switches the heater relay pin directly**.
-It very likely bypasses the kettle's own target-temperature control and
-boil-dry protection. Once on, the heater stays on until something turns it off.
+The library drives the kettle only through its physical controls, so the
+firmware stays in charge of heating, holding and its own protections.
 
-The library adds a safety net: `heat_on()` sends `heatoff` after
-`max_seconds` (default 10 minutes). That timer only lasts as long as the
-Python process does. If you build on this:
-
-- Turn the heater off when the water reaches your target temperature
-- Never run it with an empty kettle
-- Don't pass `max_seconds=None` unless you have another way to shut it off
+The CLI also has `heaton`/`heatoff`, which switch the heater pin directly.
+The library deliberately doesn't wrap them. On a real kettle, `heaton`
+logged `set HEAT High` while the mode stayed `S_Off` and the display stayed
+blank. The element can be on without the kettle or anything watching it
+knowing. Don't use them.
 
 ## How it works
 
@@ -203,13 +231,12 @@ factory partition `1.1.14SSB`.
 | Read-only | `state`, `temp`, `prts` (settings), `prtclock`, `fwinfo`, `heapprt`, `logprt`, `bc` |
 | Physical controls | `1`, `2` (short press), `1d`/`1u`, `2d`/`2u` (press/release), `left`/`right` (dial) |
 | Settings | `setunitsc`/`setunitsf`, `setclock`, `setanalog`/`setdigital`, `setaltitudem`/`setaltitudef`, `setsetting` |
-| Heater (raw GPIO) | `heaton`/`heatoff`, `warmon`/`warmoff`, `warmduty` |
+| Heater (raw GPIO, don't use) | `heaton`/`heatoff`, `warmon`/`warmoff`, `warmduty` |
 | Wi-Fi / BLE | `wifiprt`, `wifioff`, `wifista`, `wifisap`, `provreset`, `bleen`/`bledis` |
 | Firmware (dangerous) | `httpfw <url>`, `setpart`, `eraseotherpart`, `clrsettings`, `reset` |
 
 The button and dial commands go through the kettle's normal UI logic, so
-they're likely a safer route to "heat to target temperature" than raw GPIO.
-That's a possible future addition.
+the library uses them for control.
 
 ## Security note
 
@@ -219,10 +246,10 @@ only your Home Assistant host to reach it.
 
 ## Known gaps
 
-- Only the `S_Off` mode has been observed so far. Other mode names, such as
-  heating or hold, are passed through as-is.
-- The `ketl` flags and `units` values aren't decoded yet.
-- Heat control is raw GPIO, not "heat to X°".
+- The `ketl` flags never changed during testing, so their meanings are unknown.
+- What button `1` does while the kettle is on, and the long presses, haven't
+  been mapped.
+- The lowest dial setpoint hasn't been confirmed on a real kettle.
 
 ## Development
 

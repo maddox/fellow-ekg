@@ -8,3 +8,7 @@ class EKGConnectionError(EKGError):
 
 class EKGCommandError(EKGError):
     """The kettle rejected a CLI command (e.g. 'cannot find command')."""
+
+
+class EKGStateError(EKGError):
+    """The kettle isn't in a state that allows the request (e.g. off the base)."""
